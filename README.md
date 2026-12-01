@@ -3,8 +3,7 @@
   ** 
   ** This file was automatically generated. 
   ** 1) Make all changes to `README.yaml` 
-  ** 2) Run `make init` (you only need to do this once)
-  ** 3) Run`make readme` to rebuild this file. 
+  ** 2) Run `tronador readme build` to rebuild this file.
   -->
 [![README Header][readme_header_img]][readme_header_link]
 
@@ -30,6 +29,8 @@ Key capabilities:
   and custom CloudWatch resources.
 - Built-in monitor presets plus inline custom metrics selected with
   `target_name: custom`.
+- Application log filters, Application Signals span filters, and scheduled
+  Logs Insights query alarms in both service and monitor-group inputs.
 - Opt-in per-service dashboards and one fleet CloudWatch dashboard per named monitor
   group.
 - Optional SNS and Lambda alarm actions through existing AWS targets.
@@ -74,6 +75,9 @@ The monitor-group model uses a named outer group:
 - Each `monitor_groups` entry has a unique `name` and a `monitors` list containing the
   previous resource monitor structure.
 - The group name identifies its fleet dashboard when dashboards are enabled.
+- Group-wide `log_filters`, `span_filters`, and `insights_queries` define
+  keyed rules inherited by each resource in the group. A resource can tune or
+  disable an inherited rule by its key.
 - `target_name: custom` accepts an inline `metric` or `metric_query` on the monitor;
   no separate custom-definition map is required.
 - `slos` in `inputs.yaml` maps to Terraform `slo_settings` through the Terragrunt
@@ -99,7 +103,7 @@ The v2 model adds a typed service inventory:
   errors, traffic, and rejected-connection saturation metrics, metric-query latency
   SLOs, and target/ELB 5xx request-based availability SLOs.
 - `services.<key>.monitors` configures alarms/dashboard widgets from built-in
-  presets or inline custom metrics.
+  presets, inline custom metrics, log and span filters, or Logs Insights queries.
 - `services.<key>.slos` configures service-scoped Golden Signal, Golden Signal
   operational (`golden-signal-op`), operational, metric-query, request-based,
   synthetics, or rum SLOs.
@@ -958,6 +962,151 @@ slos:
           enabled: true
 ```
 
+## Monitoring application logs and spans
+
+Add one source per monitor alongside your existing APM presets. The example
+assumes the checkout application publishes structured logs to its own group
+and exports Application Signals spans through CloudWatch Transaction Search.
+
+```yaml
+services:
+  checkout:
+    resource_type: eks_service
+    resource:
+      eks:
+        cluster_name: eks-prod-use1
+        namespace: checkout-prod
+        service_name: checkout-helm
+      app_signals:
+        service: checkout-helm
+        environment: eks:eks-prod-use1/checkout-prod
+    monitors:
+      latency:
+        preset: lat_eks_service_requests_apm
+      payment_declined:
+        log_filter:
+          log_group_name: /apps/prod/checkout-helm
+          pattern: '{ $.event = "payment_declined" }'
+        threshold: 5
+        period: 300
+      charge_failures:
+        span_filter:
+          operation: POST /charge
+          status: ERROR
+        threshold: 3
+        period: 300
+      upstream_timeout:
+        insights_query:
+          log_group_identifiers: [/apps/prod/checkout-helm]
+          query_string: 'filter event = "upstream_timeout"'
+          scheduled_query_role_arn: arn:aws:iam::123456789012:role/observability-log-queries
+          ingestion_delay_seconds: 60
+        threshold: 3
+        period: 300
+```
+
+| Source | Behavior |
+| --- | --- |
+| `log_filter` | Counts matching events as they arrive in an existing Standard-class log group. Set `service_field` to match the structured log field that identifies the service in a shared group. |
+| `span_filter` | Counts matching spans ingested into `aws/spans`. The filter matches the Application Signals service and environment, plus any configured operation or status. A request can produce several matching spans. |
+| `insights_query` | Schedules a Logs Insights QL query and evaluates its result. Set `aggregation_expression` to change the default `count(*)`. Supply the AWS query role and group names or ARNs. |
+
+Source alarms use the common `threshold`, `period`, `priority`,
+`comparison_operator`, `evaluation_periods`, `datapoints_to_alarm`, and
+`treat_missing_data` settings. The defaults are 1 match or more in a
+60-second period, a single evaluation, and `notBreaching` for missing data.
+Generated telemetry alarm names end in a short, stable suffix to
+distinguish rules for services with the same name in separate namespaces.
+Set `name_override` to use an exact alarm name.
+Use a period of at least 60 seconds in whole-minute increments for all
+three sources, including dashboard-only count filters.
+Filters count using `Sum` by default. A minute with ingested events and zero
+matches publishes zero. A minute with no ingested events has missing data.
+Filters support metric-only dashboards
+with `dashboard_only: true`. Insights alarms appear in alarm status widgets.
+They run once per `period` and query that many seconds of logs. Keep the
+aggregation separate from the query string.
+Set `insights_query.ingestion_delay_seconds` to shift the query window back
+and allow for late arrivals. It defaults to zero, must be a nonnegative
+whole number, and cannot bring the period plus delay above 30 days.
+
+The Insights execution role must trust `logs.amazonaws.com` and have
+permission to run queries on the selected log groups. The deploying principal
+needs `iam:PassRole`. Scheduled queries incur Logs Insights scan charges.
+See [AWS Log Alarm setup](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/Alarm-On-Logs.html).
+
+Use the span service and environment reported by Application Signals. The
+service defaults to the resource's name. EKS defaults to
+`eks:<cluster>/<namespace>` and Lambda to `lambda:default`. Supply the exact
+environment when it differs or for other resource types. Confirm that span
+status and operation fields are present in the exported data before selecting
+them. `span_filter.status` matches a stored named value such as `ERROR`.
+AWS limits the shared `aws/spans` group to 100 metric
+filters. See [Application Signals span metrics](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/AppSignals-CustomMetrics.html#custom-span-metrics).
+
+## Sharing filter rules across a monitor group
+
+The named group applies each shared rule once per resource. Use
+`{service_name}` in a log group name or Insights log group identifier to
+select a separate group for each member. When inherited rules target the
+same log group, set the same `service_field` on those rules and give members
+distinct `service_name` values. The module matches that field exactly to
+the resource name. Use a top-level field such as `service` with a name
+matching `[A-Za-z_][A-Za-z0-9_]*`. With `service_field`, a log filter accepts
+a JSON filter pattern or an empty pattern to count every event for that
+service. A member can override an individual field, disable the rule, or
+add a standalone rule by key.
+
+```yaml
+monitor_groups:
+  - name: storefront
+    log_filters:
+      application_errors:
+        log_filter:
+          log_group_name: /apps/prod/storefront
+          service_field: service
+          pattern: '{ $.level = "ERROR" }'
+        threshold: 5
+        period: 300
+    span_filters:
+      failed_requests:
+        span_filter:
+          status: ERROR
+    insights_queries:
+      upstream_timeout:
+        insights_query:
+          log_group_identifiers: ["/apps/prod/{service_name}"]
+          query_string: 'filter event = "upstream_timeout"'
+          scheduled_query_role_arn: arn:aws:iam::123456789012:role/observability-log-queries
+        threshold: 3
+        period: 300
+    monitors:
+      - service_name: checkout
+        type: eks
+        cluster_name: eks-prod-use1
+        namespace: storefront
+        monitors:
+          - key: application_errors
+            threshold: 10
+          - key: failed_requests
+            enabled: false
+          - key: payment_declined
+            log_filter:
+              log_group_name: /apps/prod/checkout
+              pattern: '{ $.event = "payment_declined" }'
+      - service_name: payments
+        type: eks
+        cluster_name: eks-prod-use1
+        namespace: storefront
+        monitors: []
+```
+
+The error filter reads the shared storefront log group and matches records
+whose `service` field is `checkout` or `payments` for the corresponding
+alarm. Checkout alerts on at least ten application errors in five minutes
+and disables the inherited span rule. Both resources run the timeout query
+against their own log groups.
+
 ## Extending with a custom CloudWatch metric
 
 ```yaml
@@ -1005,14 +1154,14 @@ Available targets:
 | ---- | ------- |
 | <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) | >= 1.3 |
 | <a name="requirement_aws"></a> [aws](#requirement\_aws) | ~> 6.35 |
-| <a name="requirement_awscc"></a> [awscc](#requirement\_awscc) | ~> 1.49 |
+| <a name="requirement_awscc"></a> [awscc](#requirement\_awscc) | ~> 1.89 |
 
 ## Providers
 
 | Name | Version |
 | ---- | ------- |
 | <a name="provider_aws"></a> [aws](#provider\_aws) | ~> 6.35 |
-| <a name="provider_awscc"></a> [awscc](#provider\_awscc) | ~> 1.49 |
+| <a name="provider_awscc"></a> [awscc](#provider\_awscc) | ~> 1.89 |
 
 ## Modules
 
@@ -1026,9 +1175,12 @@ Available targets:
 | ---- | ---- |
 | [aws_cloudwatch_dashboard.fleet](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/cloudwatch_dashboard) | resource |
 | [aws_cloudwatch_dashboard.service](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/cloudwatch_dashboard) | resource |
+| [aws_cloudwatch_log_metric_filter.monitor](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/cloudwatch_log_metric_filter) | resource |
 | [aws_cloudwatch_metric_alarm.monitor](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/cloudwatch_metric_alarm) | resource |
 | [aws_cloudwatch_metric_alarm.slo](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/cloudwatch_metric_alarm) | resource |
 | [awscc_applicationsignals_service_level_objective.slo](https://registry.terraform.io/providers/hashicorp/awscc/latest/docs/resources/applicationsignals_service_level_objective) | resource |
+| [awscc_cloudwatch_log_alarm.monitor](https://registry.terraform.io/providers/hashicorp/awscc/latest/docs/resources/cloudwatch_log_alarm) | resource |
+| [aws_caller_identity.telemetry](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/caller_identity) | data source |
 | [aws_lambda_function.lambda](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/lambda_function) | data source |
 | [aws_region.current](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/region) | data source |
 | [aws_sns_topic.sns](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/sns_topic) | data source |
@@ -1044,7 +1196,7 @@ Available targets:
 | <a name="input_monitor_groups"></a> [monitor\_groups](#input\_monitor\_groups) | Named monitor groups containing resource monitor definitions; each group is the boundary for an optional fleet dashboard. | `any` | `[]` | no |
 | <a name="input_org"></a> [org](#input\_org) | Organization details | <pre>object({<br/>    organization_name = string<br/>    organization_unit = string<br/>    environment_type  = string<br/>    environment_name  = string<br/>  })</pre> | n/a | yes |
 | <a name="input_resource_profiles"></a> [resource\_profiles](#input\_resource\_profiles) | Custom resource profiles keyed by profile name. | <pre>map(object({<br/>    resource_type = string<br/>    identity = object({<br/>      required_fields      = list(string)<br/>      canonical_key_format = string<br/>      environment_format   = optional(string)<br/>      service_name_from    = string<br/>    })<br/>    capabilities = object({<br/>      latency           = optional(bool, false)<br/>      errors            = optional(bool, false)<br/>      faults            = optional(bool, false)<br/>      traffic           = optional(bool, false)<br/>      saturation        = optional(bool, false)<br/>      health            = optional(bool, false)<br/>      app_signals_slo   = optional(bool, false)<br/>      metric_query_slo  = optional(bool, false)<br/>      request_based_slo = optional(bool, false)<br/>    })<br/>    default_monitor_presets   = optional(map(string), {})<br/>    default_dashboard_presets = optional(list(string), [])<br/>    prerequisites             = optional(list(string), [])<br/>  }))</pre> | `{}` | no |
-| <a name="input_services"></a> [services](#input\_services) | Typed v2 service observability definitions for alarms, SLOs, and dashboards. | <pre>map(object({<br/>    enabled       = optional(bool, true)<br/>    display_name  = optional(string)<br/>    resource_type = string<br/>    profile       = optional(string)<br/><br/>    resource = object({<br/>      account_id = optional(string)<br/>      region     = optional(string)<br/>      partition  = optional(string, "aws")<br/><br/>      eks = optional(object({<br/>        cluster_name = string<br/>        namespace    = string<br/>        service_name = string<br/>      }))<br/><br/>      lambda = optional(object({<br/>        function_name = string<br/>        alias         = optional(string)<br/>      }))<br/><br/>      elasticbeanstalk = optional(object({<br/>        application_name         = string<br/>        environment_name         = string<br/>        platform                 = optional(string, "linux")<br/>        enhanced_health_required = optional(bool, true)<br/>        published_metrics        = optional(set(string), ["EnvironmentHealth"])<br/>      }))<br/><br/>      synthetics = optional(object({<br/>        canary_name = string<br/>      }))<br/><br/>      rum = optional(object({<br/>        app_monitor_name = string<br/>      }))<br/><br/>      api_gateway = optional(object({<br/>        api_name = string<br/>        stage    = string<br/>      }))<br/><br/>      ec2 = optional(object({<br/>        instance_id = string<br/>      }))<br/><br/>      load_balancer = optional(object({<br/>        arn_suffix = string<br/>      }))<br/><br/>      app_signals = optional(object({<br/>        enabled     = optional(bool, true)<br/>        environment = optional(string)<br/>        service     = optional(string)<br/>      }), {})<br/><br/>      dimensions = optional(map(string), {})<br/>    })<br/><br/>    monitors = optional(map(object({<br/>      enabled               = optional(bool, true)<br/>      preset                = optional(string)<br/>      name                  = optional(string)<br/>      priority              = optional(number, 3)<br/>      threshold             = optional(number)<br/>      comparison_operator   = optional(string)<br/>      evaluation_periods    = optional(number)<br/>      datapoints_to_alarm   = optional(number)<br/>      period                = optional(number)<br/>      statistic             = optional(string)<br/>      unit                  = optional(string)<br/>      treat_missing_data    = optional(string)<br/>      dashboard_only        = optional(bool)<br/>      allow_missing_metrics = optional(bool, false)<br/>      override              = optional(bool, false)<br/>      name_override         = optional(string)<br/>      description_override  = optional(string)<br/>      metric = optional(object({<br/>        namespace   = string<br/>        metric_name = string<br/>        dimensions  = optional(map(string), {})<br/>        statistic   = optional(string)<br/>        period      = optional(number)<br/>        unit        = optional(string)<br/>      }))<br/>      metric_query = optional(list(object({<br/>        id          = string<br/>        expression  = optional(string)<br/>        label       = optional(string)<br/>        return_data = optional(bool, true)<br/>        metric = optional(object({<br/>          namespace   = string<br/>          metric_name = string<br/>          dimensions  = optional(map(string), {})<br/>          statistic   = string<br/>          period      = optional(number)<br/>          unit        = optional(string)<br/>        }))<br/>      })), [])<br/>      dashboard = optional(object({<br/>        widget_type = optional(string, "metric")<br/>        title       = optional(string)<br/>        width       = optional(number, 12)<br/>        height      = optional(number, 6)<br/>      }), {})<br/>    })), {})<br/><br/>    slos = optional(map(object({<br/>      enabled                = optional(bool, true)<br/>      type                   = string<br/>      preset                 = optional(string)<br/>      name_override          = optional(string)<br/>      description            = optional(string)<br/>      comparison             = optional(string)<br/>      comparisson            = optional(string)<br/>      threshold              = optional(number)<br/>      metric_type            = optional(string)<br/>      statistic              = optional(string)<br/>      period_seconds         = optional(number)<br/>      operations             = optional(list(string), [])<br/>      latency_threshold      = optional(number)<br/>      availability_threshold = optional(number)<br/>      latency_statistic      = optional(string)<br/>      errors_threshold       = optional(number)<br/>      traffic_threshold      = optional(number)<br/>      saturation_threshold   = optional(number)<br/>      saturation_metric      = optional(string)<br/>      alarm = optional(object({<br/>        enabled                  = optional(bool, false)<br/>        priority                 = optional(number, 1)<br/>        threshold                = optional(number, 1)<br/>        datapoints_to_alarm      = optional(number, 1)<br/>        period                   = optional(number, 60)<br/>        look_back_window_minutes = optional(number, 60)<br/>      }), {})<br/>      goal = optional(object({<br/>        attainment        = optional(number, 99.9)<br/>        duration          = optional(number, 7)<br/>        duration_unit     = optional(string, "DAY")<br/>        warning_threshold = optional(number, 80)<br/>      }), {})<br/>    })), {})<br/><br/>    dashboard = optional(object({<br/>      enabled     = optional(bool, true)<br/>      presets     = optional(list(string), [])<br/>      runbook_url = optional(string)<br/>      custom_widgets = optional(list(object({<br/>        id         = string<br/>        position   = optional(string, "append")<br/>        type       = string<br/>        title      = optional(string)<br/>        markdown   = optional(string)<br/>        width      = optional(number)<br/>        height     = optional(number)<br/>        properties = optional(any)<br/>      })), [])<br/>    }), {})<br/><br/>    tags = optional(map(string), {})<br/>  }))</pre> | `{}` | no |
+| <a name="input_services"></a> [services](#input\_services) | Typed v2 service observability definitions for alarms, SLOs, and dashboards. | <pre>map(object({<br/>    enabled       = optional(bool, true)<br/>    display_name  = optional(string)<br/>    resource_type = string<br/>    profile       = optional(string)<br/><br/>    resource = object({<br/>      account_id = optional(string)<br/>      region     = optional(string)<br/>      partition  = optional(string, "aws")<br/><br/>      eks = optional(object({<br/>        cluster_name = string<br/>        namespace    = string<br/>        service_name = string<br/>      }))<br/><br/>      lambda = optional(object({<br/>        function_name = string<br/>        alias         = optional(string)<br/>      }))<br/><br/>      elasticbeanstalk = optional(object({<br/>        application_name         = string<br/>        environment_name         = string<br/>        platform                 = optional(string, "linux")<br/>        enhanced_health_required = optional(bool, true)<br/>        published_metrics        = optional(set(string), ["EnvironmentHealth"])<br/>      }))<br/><br/>      synthetics = optional(object({<br/>        canary_name = string<br/>      }))<br/><br/>      rum = optional(object({<br/>        app_monitor_name = string<br/>      }))<br/><br/>      api_gateway = optional(object({<br/>        api_name = string<br/>        stage    = string<br/>      }))<br/><br/>      ec2 = optional(object({<br/>        instance_id = string<br/>      }))<br/><br/>      load_balancer = optional(object({<br/>        arn_suffix = string<br/>      }))<br/><br/>      app_signals = optional(object({<br/>        enabled     = optional(bool, true)<br/>        environment = optional(string)<br/>        service     = optional(string)<br/>      }), {})<br/><br/>      dimensions = optional(map(string), {})<br/>    })<br/><br/>    monitors = optional(map(object({<br/>      enabled               = optional(bool, true)<br/>      preset                = optional(string)<br/>      name                  = optional(string)<br/>      priority              = optional(number, 3)<br/>      threshold             = optional(number)<br/>      comparison_operator   = optional(string)<br/>      evaluation_periods    = optional(number)<br/>      datapoints_to_alarm   = optional(number)<br/>      period                = optional(number)<br/>      statistic             = optional(string)<br/>      unit                  = optional(string)<br/>      treat_missing_data    = optional(string)<br/>      dashboard_only        = optional(bool)<br/>      allow_missing_metrics = optional(bool, false)<br/>      override              = optional(bool, false)<br/>      name_override         = optional(string)<br/>      description_override  = optional(string)<br/>      log_filter = optional(object({<br/>        log_group_name = string<br/>        pattern        = string<br/>        service_field  = optional(string)<br/>      }))<br/>      span_filter = optional(object({<br/>        operation = optional(string)<br/>        status    = optional(string)<br/>      }))<br/>      insights_query = optional(object({<br/>        log_group_identifiers    = list(string)<br/>        query_string             = string<br/>        service_field            = optional(string)<br/>        scheduled_query_role_arn = string<br/>        aggregation_expression   = optional(string)<br/>        ingestion_delay_seconds  = optional(number)<br/>      }))<br/>      metric = optional(object({<br/>        namespace   = string<br/>        metric_name = string<br/>        dimensions  = optional(map(string), {})<br/>        statistic   = optional(string)<br/>        period      = optional(number)<br/>        unit        = optional(string)<br/>      }))<br/>      metric_query = optional(list(object({<br/>        id          = string<br/>        expression  = optional(string)<br/>        label       = optional(string)<br/>        return_data = optional(bool, true)<br/>        metric = optional(object({<br/>          namespace   = string<br/>          metric_name = string<br/>          dimensions  = optional(map(string), {})<br/>          statistic   = string<br/>          period      = optional(number)<br/>          unit        = optional(string)<br/>        }))<br/>      })), [])<br/>      dashboard = optional(object({<br/>        widget_type = optional(string, "metric")<br/>        title       = optional(string)<br/>        width       = optional(number, 12)<br/>        height      = optional(number, 6)<br/>      }), {})<br/>    })), {})<br/><br/>    slos = optional(map(object({<br/>      enabled                = optional(bool, true)<br/>      type                   = string<br/>      preset                 = optional(string)<br/>      name_override          = optional(string)<br/>      description            = optional(string)<br/>      comparison             = optional(string)<br/>      comparisson            = optional(string)<br/>      threshold              = optional(number)<br/>      metric_type            = optional(string)<br/>      statistic              = optional(string)<br/>      period_seconds         = optional(number)<br/>      operations             = optional(list(string), [])<br/>      latency_threshold      = optional(number)<br/>      availability_threshold = optional(number)<br/>      latency_statistic      = optional(string)<br/>      errors_threshold       = optional(number)<br/>      traffic_threshold      = optional(number)<br/>      saturation_threshold   = optional(number)<br/>      saturation_metric      = optional(string)<br/>      alarm = optional(object({<br/>        enabled                  = optional(bool, false)<br/>        priority                 = optional(number, 1)<br/>        threshold                = optional(number, 1)<br/>        datapoints_to_alarm      = optional(number, 1)<br/>        period                   = optional(number, 60)<br/>        look_back_window_minutes = optional(number, 60)<br/>      }), {})<br/>      goal = optional(object({<br/>        attainment        = optional(number, 99.9)<br/>        duration          = optional(number, 7)<br/>        duration_unit     = optional(string, "DAY")<br/>        warning_threshold = optional(number, 80)<br/>      }), {})<br/>    })), {})<br/><br/>    dashboard = optional(object({<br/>      enabled     = optional(bool, true)<br/>      presets     = optional(list(string), [])<br/>      runbook_url = optional(string)<br/>      custom_widgets = optional(list(object({<br/>        id         = string<br/>        position   = optional(string, "append")<br/>        type       = string<br/>        title      = optional(string)<br/>        markdown   = optional(string)<br/>        width      = optional(number)<br/>        height     = optional(number)<br/>        properties = optional(any)<br/>      })), [])<br/>    }), {})<br/><br/>    tags = optional(map(string), {})<br/>  }))</pre> | `{}` | no |
 | <a name="input_slo_settings"></a> [slo\_settings](#input\_slo\_settings) | Legacy SLO settings for the monitoring module. Kept for backward compatibility. | `any` | `{}` | no |
 | <a name="input_spoke_def"></a> [spoke\_def](#input\_spoke\_def) | Spoke ID Number, must be a 3 digit number | `string` | `"001"` | no |
 

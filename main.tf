@@ -7,28 +7,57 @@
 #     Distributed Under Apache v2.0 License
 #
 
+locals {
+  monitor_alarm_settings = {
+    for name, item in local.alarm_rules : name => {
+      comparison_operator = coalesce(try(item.monitor.comparison_operator, null), item.config.comparison_operator)
+      evaluation_periods  = coalesce(try(item.monitor.evaluation_periods, null), item.config.evaluation_periods)
+      datapoints_to_alarm = coalesce(try(item.monitor.datapoints_to_alarm, null), item.config.datapoints_to_alarm)
+      period              = try(coalesce(try(item.monitor.period, null), try(item.config.period, null)), null)
+      threshold           = coalesce(try(item.monitor.threshold, null), try(item.config.default_threshold, null))
+      treat_missing_data  = coalesce(try(item.monitor.treat_missing_data, null), try(item.config.treat_missing_data, null), "missing")
+    }
+  }
+
+  monitor_tags = {
+    for name, item in local.alarm_rules : name => merge(
+      local.all_tags,
+      try(item.group.tags, {}),
+      {
+        "alarm-priority"       = tostring(item.monitor.priority)
+        "observability-config" = item.config.name
+        "service-name"         = item.group.service_name
+        "service-key"          = item.service_key
+      },
+      item.monitor_group_name != null ? {
+        "monitor-group" = item.monitor_group_name
+      } : {}
+    )
+  }
+}
+
 resource "aws_cloudwatch_metric_alarm" "monitor" {
   for_each            = local.groups_map
   alarm_name          = each.value.monitor_name
   alarm_description   = each.value.rendered_description
-  comparison_operator = coalesce(try(each.value.monitor.comparison_operator, null), each.value.config.comparison_operator)
-  evaluation_periods  = coalesce(try(each.value.monitor.evaluation_periods, null), each.value.config.evaluation_periods)
-  datapoints_to_alarm = coalesce(try(each.value.monitor.datapoints_to_alarm, null), each.value.config.datapoints_to_alarm)
-  period              = length(try(each.value.rendered_metric_query, {})) == 0 ? coalesce(try(each.value.monitor.period, null), try(each.value.config.period, null)) : null
-  metric_name         = try(each.value.config.metric_name, null)
-  statistic = length(try(each.value.rendered_metric_query, {})) == 0 ? try(
+  comparison_operator = local.monitor_alarm_settings[each.key].comparison_operator
+  evaluation_periods  = local.monitor_alarm_settings[each.key].evaluation_periods
+  datapoints_to_alarm = local.monitor_alarm_settings[each.key].datapoints_to_alarm
+  period              = length(try(each.value.rendered_metric_query, {})) == 0 ? local.monitor_alarm_settings[each.key].period : null
+  metric_name         = contains(keys(local.count_monitors), each.value.monitor_id) ? one(aws_cloudwatch_log_metric_filter.monitor[each.value.monitor_id].metric_transformation).name : try(each.value.config.metric_name, null)
+  statistic = contains(keys(local.count_monitors), each.value.monitor_id) ? "Sum" : length(try(each.value.rendered_metric_query, {})) == 0 ? try(
     startswith(lower(coalesce(try(each.value.monitor.statistic, null), try(each.value.config.statistic, null))), "p") ? null : coalesce(try(each.value.monitor.statistic, null), try(each.value.config.statistic, null)),
     null
   ) : null
-  extended_statistic = length(try(each.value.rendered_metric_query, {})) == 0 ? try(
+  extended_statistic = !contains(keys(local.count_monitors), each.value.monitor_id) && length(try(each.value.rendered_metric_query, {})) == 0 ? try(
     startswith(lower(coalesce(try(each.value.monitor.statistic, null), try(each.value.config.statistic, null))), "p") ? coalesce(try(each.value.monitor.statistic, null), try(each.value.config.statistic, null)) : null,
     null
   ) : null
-  namespace                             = try(each.value.config.namespace, null)
-  threshold                             = coalesce(try(each.value.monitor.threshold, null), try(each.value.config.default_threshold, null))
+  namespace                             = contains(keys(local.count_monitors), each.value.monitor_id) ? one(aws_cloudwatch_log_metric_filter.monitor[each.value.monitor_id].metric_transformation).namespace : try(each.value.config.namespace, null)
+  threshold                             = local.monitor_alarm_settings[each.key].threshold
   threshold_metric_id                   = try(each.value.config.threshold_metric_id, null)
-  unit                                  = length(try(each.value.rendered_metric_query, {})) == 0 ? try(coalesce(try(each.value.monitor.unit, null), try(each.value.config.unit, null)), null) : null
-  treat_missing_data                    = coalesce(try(each.value.monitor.treat_missing_data, null), try(each.value.config.treat_missing_data, null), "missing")
+  unit                                  = contains(keys(local.count_monitors), each.value.monitor_id) ? "Count" : length(try(each.value.rendered_metric_query, {})) == 0 ? try(coalesce(try(each.value.monitor.unit, null), try(each.value.config.unit, null)), null) : null
+  treat_missing_data                    = local.monitor_alarm_settings[each.key].treat_missing_data
   evaluate_low_sample_count_percentiles = try(each.value.config.evaluate_low_sample, null)
   actions_enabled                       = (length(local.alarm_actions) + length(local.ok_actions)) > 0
   alarm_actions                         = local.alarm_actions
@@ -59,19 +88,7 @@ resource "aws_cloudwatch_metric_alarm" "monitor" {
     }
   }
 
-  tags = merge(
-    local.all_tags,
-    try(each.value.group.tags, {}),
-    {
-      "alarm-priority"       = tostring(each.value.monitor.priority)
-      "observability-config" = each.value.config.name
-      "service-name"         = each.value.group.service_name
-      "service-key"          = each.value.service_key
-    },
-    each.value.monitor_group_name != null ? {
-      "monitor-group" = each.value.monitor_group_name
-    } : {}
-  )
+  tags = local.monitor_tags[each.key]
 
   lifecycle {
     precondition {

@@ -45,17 +45,19 @@ locals {
     local.service_inventory_from_monitors
   )
 
+  dashboard_alarms = merge(aws_cloudwatch_metric_alarm.monitor, awscc_cloudwatch_log_alarm.monitor)
+
   alarm_names_by_service = {
     for service_key in keys(local.dashboard_service_inventory) : service_key => {
-      for alarm_key, alarm in aws_cloudwatch_metric_alarm.monitor : local.groups_map[alarm_key].monitor_key => alarm.alarm_name
-      if local.groups_map[alarm_key].service_key == service_key
+      for alarm_key, alarm in local.dashboard_alarms : local.alarm_rules[alarm_key].monitor_key => alarm.alarm_name
+      if local.alarm_rules[alarm_key].service_key == service_key
     }
   }
 
   alarm_arns_by_service = {
     for service_key in keys(local.dashboard_service_inventory) : service_key => {
-      for alarm_key, alarm in aws_cloudwatch_metric_alarm.monitor : local.groups_map[alarm_key].monitor_key => alarm.arn
-      if local.groups_map[alarm_key].service_key == service_key
+      for alarm_key, alarm in local.dashboard_alarms : local.alarm_rules[alarm_key].monitor_key => alarm.arn
+      if local.alarm_rules[alarm_key].service_key == service_key
     }
   }
 
@@ -69,7 +71,7 @@ locals {
   dashboard_metrics_by_service = {
     for service_key in keys(local.dashboard_service_inventory) : service_key => [
       for monitor_key, item in local.dashboard_monitor_map : item
-      if item.service_key == service_key && (try(item.config.metric_name, null) != null || length(try(item.rendered_metric_query, {})) > 0)
+      if item.service_key == service_key && (contains(keys(local.count_monitors), item.monitor_id) || try(item.config.metric_name, null) != null || length(try(item.rendered_metric_query, {})) > 0)
     ]
   }
 
@@ -105,7 +107,7 @@ locals {
             title  = item.monitor.name
             region = data.aws_region.current.region
             period = coalesce(try(item.monitor.period, null), try(item.config.period, null), var.dashboard_settings.period)
-            stat   = coalesce(try(item.monitor.statistic, null), try(item.config.statistic, null), "Average")
+            stat   = contains(keys(local.count_monitors), item.monitor_id) ? "Sum" : coalesce(try(item.monitor.statistic, null), try(item.config.statistic, null), "Average")
             metrics = jsondecode(jsonencode(concat(
               [
                 for query_key, query in item.rendered_metric_query : concat(
@@ -137,9 +139,11 @@ locals {
               ],
               [
                 for direct_metric in [item] : concat(
-                  [direct_metric.config.namespace, direct_metric.config.metric_name],
+                  contains(keys(local.count_monitors), item.monitor_id) ? [
+                    local.filter_metrics[item.monitor_id].namespace, local.filter_metrics[item.monitor_id].name
+                  ] : [direct_metric.config.namespace, direct_metric.config.metric_name],
                   flatten([for dim_key, dim_value in direct_metric.rendered_dimensions : [dim_key, dim_value]]),
-                  [{ stat = coalesce(try(direct_metric.monitor.statistic, null), try(direct_metric.config.statistic, null), "Average") }]
+                  [{ stat = contains(keys(local.count_monitors), item.monitor_id) ? "Sum" : coalesce(try(direct_metric.monitor.statistic, null), try(direct_metric.config.statistic, null), "Average") }]
                 )
                 if length(try(item.rendered_metric_query, {})) == 0
               ]
@@ -182,8 +186,8 @@ locals {
 
   fleet_alarm_arns = {
     for monitor_group in var.monitor_groups : monitor_group.name => [
-      for alarm_key, alarm in aws_cloudwatch_metric_alarm.monitor : alarm.arn
-      if local.groups_map[alarm_key].monitor_group_name == monitor_group.name
+      for alarm_key, alarm in local.dashboard_alarms : alarm.arn
+      if local.alarm_rules[alarm_key].monitor_group_name == monitor_group.name
     ]
   }
 

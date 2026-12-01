@@ -8,6 +8,28 @@ alarm_targets: [] # (Optional) Alarm action targets. Default: []; set null or []
 monitor_groups: [] # (Optional) Named alarm groups; each group is an optional fleet-dashboard boundary. Default: [].
 # monitor_groups: # (Optional) Named groups containing the current resource monitor structure.
 #   - name: applications # (Required) Unique group name used by its fleet dashboard.
+#     log_filters: # (Optional) Log rules applied to every resource in this group. Default: {}.
+#       application_errors: # (Required) Stable rule key used for member overrides.
+#         threshold: 5 # (Optional) Alarm at 5 matches or more. Filter default: 1.
+#         period: 300 # (Optional) Count matches per 300 seconds. Use whole minutes. Default: 60.
+#         log_filter: # (Required for log_filters) Log pattern source.
+#           log_group_name: /apps/prod/storefront # (Required) Existing log group. Use {service_name} in the name for separate groups per resource.
+#           service_field: service # (Required for shared log groups) Top-level field matched exactly to each resource name.
+#           pattern: '{ $.level = "ERROR" }' # (Optional with service_field) JSON filter pattern. Empty matches all events for the service.
+#     span_filters: # (Optional) Span rules applied to every resource in this group. Default: {}.
+#       failed_requests: # (Required) Stable rule key used for member overrides.
+#         span_filter: # (Required for span_filters) Application Signals span source.
+#           status: ERROR # (Optional) Stored named span status. Valid values: ERROR, OK, UNSET.
+#     insights_queries: # (Optional) Logs Insights rules applied to every resource in this group. Default: {}.
+#       declined_payments: # (Required) Stable rule key used for member overrides.
+#         insights_query: # (Required for insights_queries) Scheduled Logs Insights query.
+#           log_group_identifiers: # (Required) Existing log group names or ARNs.
+#             - /apps/prod/{service_name}
+#           query_string: 'filter event = "payment_declined"' # (Required) Logs Insights QL query.
+#           service_field: service # (Optional) Top-level field matched to the resource name. Required for inherited rules using a shared log group.
+#           scheduled_query_role_arn: arn:aws:iam::123456789012:role/observability-log-queries # (Required) Existing scheduled query role.
+#           aggregation_expression: count(*) # (Optional) Result aggregation. Default: count(*).
+#           ingestion_delay_seconds: 60 # (Optional) Shift the query window this many seconds into the past. Default: 0.
 #     monitors: # (Required) Resources monitored as part of this group.
 #       - service_name: checkout-helm # (Required) Service/resource name used in alarm names and metric dimensions.
 #         type: eks # (Required) Resource type. Valid values: eks, lambda, apigateway, ec2, alb, elasticbeanstalk, custom.
@@ -16,8 +38,19 @@ monitor_groups: [] # (Optional) Named alarm groups; each group is an optional fl
 #         application_name: my-application # (Required for elasticbeanstalk) Elastic Beanstalk application name.
 #         environment_name: my-environment # (Required for elasticbeanstalk) Elastic Beanstalk environment name.
 #         stage: prod # (Required for apigateway) API Gateway stage name.
+#         app_signals: # (Optional) Application Signals identity for span rules.
+#           service: checkout-helm # (Optional) Override the resource service name for span matching.
+#           environment: eks:eks-prod-use1/checkout-prod # (Optional for EKS and Lambda) Application Signals environment for span matching. EKS defaults to eks:<cluster>/<namespace> and Lambda defaults to lambda:default.
 #         tags: {} # (Optional) Extra tags merged into generated alarms. Default: {}.
 #         monitors: # (Required) Preset or inline custom alarms for this resource.
+#           - key: application_errors # (Required for inherited rule) Key of the group rule to override.
+#             threshold: 10 # (Optional) Override only this resource's alarm threshold.
+#           - key: failed_requests # (Required for inherited rule) Key of the group rule to disable.
+#             enabled: false # (Optional) Whether the effective rule is active. Default: true.
+#           - key: checkout_errors # (Required for standalone telemetry rules) Stable monitor key.
+#             log_filter: # (Required for this rule) Log pattern source.
+#               log_group_name: /apps/prod/checkout-helm # (Required) Existing checkout log group.
+#               pattern: '{ $.event = "payment_error" }' # (Required) CloudWatch Logs filter pattern.
 #           - name: REQUEST LATENCY # (Required) Human-readable alarm label.
 #             target_name: lat_eks_service_requests_apm # (Required) Built-in preset key, or custom for an inline metric.
 #             priority: 2 # (Required) Alarm priority used in generated alarm names.
@@ -31,6 +64,9 @@ monitor_groups: [] # (Optional) Named alarm groups; each group is an optional fl
 #             dashboard_only: false # (Optional) If true, render dashboard widget without creating an alarm. Default: false.
 #       - service_name: payments-prod # (Required) Custom resource name.
 #         type: custom # (Required) Selects a custom resource.
+#         app_signals: # (Required for this resource's inherited span rule) Application Signals identity.
+#           service: payments-prod # (Optional) Override the resource service name for span matching.
+#           environment: prod # (Required for this resource's span rule) Application Signals environment.
 #         monitors:
 #           - name: QUEUE DEPTH # (Required) Human-readable custom alarm label.
 #             target_name: custom # (Required) Selects an inline custom CloudWatch metric.
@@ -145,9 +181,9 @@ services: {} # (Optional) Typed v2 service definitions for alarms, SLOs, and das
 #         instance_id: i-0123456789abcdef0 # (Required) EC2 instance ID used by the InstanceId CloudWatch dimension.
 #       load_balancer: # (Required for application_load_balancer) Application Load Balancer identity.
 #         arn_suffix: app/public-alb/50dc6c495c0c9188 # (Required) Final ARN portion used by the LoadBalancer CloudWatch dimension.
-#       app_signals: # (Optional) Application Signals override for SLOs. Default: enabled.
+#       app_signals: # (Optional) Application Signals identity for SLOs and span filters. Default: enabled.
 #         enabled: true # (Optional) Whether Application Signals identities are used. Default: true.
-#         environment: eks:eks-prod-use1/checkout-prod # (Optional) Override Application Signals Environment value.
+#         environment: eks:eks-prod-use1/checkout-prod # (Optional) Application Signals environment override. Span filters default to eks:<cluster>/<namespace> for EKS and lambda:default for Lambda.
 #         service: checkout-helm # (Optional) Override Application Signals Service value.
 #       dimensions: {} # (Required for custom) CloudWatch dimensions for custom resources. Default: {}.
 #     monitors: # (Optional) Monitors keyed by stable monitor ID. Default: {}.
@@ -182,6 +218,26 @@ services: {} # (Optional) Typed v2 service definitions for alarms, SLOs, and das
 #           title: Latency p99 # (Optional) Widget title. Default: monitor name.
 #           width: 12 # (Optional) Widget width. Default: 12.
 #           height: 6 # (Optional) Widget height. Default: 6.
+#       application_errors: # (Required) Stable log rule key.
+#         threshold: 5 # (Optional) Alarm at 5 matches or more. Filter default: 1.
+#         period: 300 # (Optional) Count matches per 300 seconds. Use whole minutes. Default: 60.
+#         log_filter: # (Required for this rule) Log pattern source.
+#           log_group_name: /apps/prod/checkout-helm # (Required) Existing log group.
+#           service_field: service # (Optional) Top-level field matched exactly to the resource name.
+#           pattern: '{ $.level = "ERROR" }' # (Optional with service_field) JSON filter pattern when service_field is set, otherwise any CloudWatch Logs filter pattern.
+#       failed_requests: # (Required) Stable span rule key.
+#         span_filter: # (Required for this rule) Application Signals span source.
+#           operation: POST /charge # (Optional) Match this exact operation.
+#           status: ERROR # (Optional) Stored named span status. Valid values: ERROR, OK, UNSET.
+#       declined_payments: # (Required) Stable query rule key.
+#         insights_query: # (Required for this rule) Scheduled Logs Insights query.
+#           log_group_identifiers: # (Required) Existing log group names or ARNs.
+#             - /apps/prod/checkout-helm
+#           query_string: 'filter event = "payment_declined"' # (Required) Logs Insights QL query.
+#           service_field: service # (Optional) Top-level field matched exactly to the resource name.
+#           scheduled_query_role_arn: arn:aws:iam::123456789012:role/observability-log-queries # (Required) Existing scheduled query role.
+#           aggregation_expression: count(*) # (Optional) Result aggregation. Default: count(*).
+#           ingestion_delay_seconds: 60 # (Optional) Shift the query window this many seconds into the past. Default: 0.
 #     slos: # (Optional) Service-scoped SLOs. Default: {}.
 #       golden: # (Required) Stable SLO key.
 #         enabled: true # (Optional) Whether this SLO is managed. Default: true.

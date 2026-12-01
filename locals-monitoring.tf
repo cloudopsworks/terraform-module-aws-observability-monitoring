@@ -43,13 +43,50 @@ locals {
     custom                       = "custom"
   }
 
-  monitor_group_resources = flatten([
-    for monitor_group in var.monitor_groups : [
-      for resource in monitor_group.monitors : merge(resource, {
-        monitor_group_name = monitor_group.name
-      })
+  monitor_group_rules = {
+    for group in var.monitor_groups : group.name => merge(
+      { for key, rule in merge(try(group.log_filters, null)) : key => merge(rule, { inherited_source = "log_filter" }) },
+      { for key, rule in merge(try(group.span_filters, null)) : key => merge(rule, { inherited_source = "span_filter" }) },
+      { for key, rule in merge(try(group.insights_queries, null)) : key => merge(rule, { inherited_source = "insights_query" }) }
+    )
+  }
+
+  monitor_group_members = flatten([
+    for group in var.monitor_groups : [
+      for resource in group.monitors : {
+        group_name = group.name
+        resource   = resource
+        overrides = {
+          for monitor in try(resource.monitors, []) : monitor.key => monitor
+          if try(contains(keys(local.monitor_group_rules[group.name]), monitor.key), false)
+        }
+      }
+      if try(coalesce(resource.enabled, true), true)
     ]
   ])
+
+  monitor_group_resources = [
+    for member in local.monitor_group_members : merge(member.resource, {
+      monitor_group_name = member.group_name
+      monitors = concat(
+        [for monitor in try(member.resource.monitors, []) : monitor
+          if try(coalesce(monitor.enabled, true), true) && !try(contains(keys(local.monitor_group_rules[member.group_name]), monitor.key), false)
+        ],
+        [for key, rule in local.monitor_group_rules[member.group_name] : merge(
+          rule,
+          try(member.overrides[key], {}),
+          {
+            for source in ["log_filter", "span_filter", "insights_query"] :
+            source => merge(try(rule[source], null), try(member.overrides[key][source], null))
+            if try(rule[source], null) != null || try(member.overrides[key][source], null) != null
+          },
+          { key = key, inherited_source = rule.inherited_source }
+          )
+          if coalesce(try(member.overrides[key].enabled, null), try(rule.enabled, null), true)
+        ]
+      )
+    })
+  ]
 
   v2_monitor_groups = [
     for service_key, service in var.services : {
@@ -76,6 +113,7 @@ locals {
       environment_name   = service.resource_type == "elasticbeanstalk_environment" ? service.resource.elasticbeanstalk.environment_name : null
       published_metrics  = service.resource_type == "elasticbeanstalk_environment" ? service.resource.elasticbeanstalk.published_metrics : []
       stage              = service.resource_type == "api_gateway" ? service.resource.api_gateway.stage : null
+      app_signals        = service.resource.app_signals
       account_id         = try(service.resource.account_id, null)
       region             = try(service.resource.region, null)
       canonical_key = coalesce(
@@ -101,6 +139,11 @@ locals {
           allow_missing_metrics = try(monitor.allow_missing_metrics, false)
           override              = try(monitor.override, false)
           name_override         = try(monitor.name_override, null)
+          log_filter            = monitor.log_filter
+          span_filter           = monitor.span_filter
+          insights_query        = monitor.insights_query
+          preset                = monitor.preset
+          description_override  = monitor.description_override
           threshold             = try(monitor.threshold, null)
           account_id            = try(service.resource.account_id, null)
           period                = try(monitor.period, null)
@@ -151,9 +194,33 @@ locals {
     }
   }
 
+  normalized_monitor_groups = [
+    for group in local.monitor_groups_input : merge(group, {
+      monitors = [
+        for monitor in try(group.monitors, []) : merge(monitor, {
+          telemetry_sources = compact([
+            try(monitor.log_filter, null) != null ? "log_filter" : "",
+            try(monitor.span_filter, null) != null ? "span_filter" : "",
+            try(monitor.insights_query, null) != null ? "insights_query" : ""
+          ])
+          effective_target = (
+            try(monitor.log_filter, null) != null || try(monitor.span_filter, null) != null ||
+            try(monitor.insights_query, null) != null || try(monitor.inherited_source, null) != null
+          ) ? "custom" : monitor.target_name
+          catalog_target = try(coalesce(
+            try(monitor.preset, null),
+            group.monitor_group_name != null ? try(monitor.target_name, null) : null
+          ), null)
+          name     = try(coalesce(try(monitor.name, null), upper(replace(monitor.key, "_", " "))), monitor.name)
+          priority = try(coalesce(monitor.priority, 3), 3)
+        })
+      ]
+    })
+  ]
+
   groups = flatten([
-    for group in local.monitor_groups_input : [
-      for monitor in try(group.monitors, []) : {
+    for group in local.normalized_monitor_groups : [
+      for monitor in group.monitors : {
         monitor_name = coalesce(try(monitor.name_override, null), format("[P%s] [%s] [%s] [%s] %s - %s - %s",
           monitor.priority,
           lower(var.org.organization_unit),
@@ -174,13 +241,13 @@ locals {
           try(group.type, "") == "alb" ? format("alb:%s", group.service_name) :
           format("%s:%s", try(group.type, "custom"), group.service_name)
         )
-        monitor_key        = try(monitor.key, monitor.target_name)
+        monitor_key        = try(monitor.key, monitor.target_name, monitor.name)
         monitor_group_name = try(group.monitor_group_name, null)
-        dashboard_only     = coalesce(try(monitor.dashboard_only, null), try(local.monitor_definition_map[monitor.target_name].dashboard_only, null), false)
+        dashboard_only     = coalesce(try(monitor.dashboard_only, null), try(local.monitor_definition_map[monitor.effective_target].dashboard_only, null), false)
         group              = group
         monitor            = monitor
         config = merge(
-          local.monitor_definition_map[monitor.target_name],
+          local.monitor_definition_map[monitor.effective_target],
           try({
             namespace   = monitor.metric.namespace
             metric_name = monitor.metric.metric_name
@@ -189,17 +256,21 @@ locals {
             unit        = try(monitor.metric.unit, try(monitor.unit, null))
             dimensions  = try(monitor.metric.dimensions, {})
           }, {}),
+          {
+            for key, value in local.telemetry_defaults : key => value
+            if length(monitor.telemetry_sources) > 0 || try(monitor.inherited_source, null) != null
+          },
           length(try(monitor.metric_query, [])) > 0 ? {
             metric_query = { for query in monitor.metric_query : query.id => query }
           } : {}
         )
-        rendered_description = replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(try(coalesce(try(monitor.description_override, null), try(local.monitor_definition_map[monitor.target_name].description, null), try(local.monitor_definition_map[monitor.target_name].description_template, null)), ""), "$${group.service_name}", (try(group.service_name, null) != null ? tostring(group.service_name) : "")), "$${group.cluster_name}", (try(group.cluster_name, null) != null ? tostring(group.cluster_name) : "")), "$${group.namespace}", (try(group.namespace, null) != null ? tostring(group.namespace) : "")), "$${group.stage}", (try(group.stage, null) != null ? tostring(group.stage) : "")), "$${try(monitor.threshold, 5)}", (try(monitor.threshold, null) != null ? tostring(monitor.threshold) : "5")), "$${try(monitor.threshold, 10)}", (try(monitor.threshold, null) != null ? tostring(monitor.threshold) : "10")), "$${try(monitor.threshold, 20)}", (try(monitor.threshold, null) != null ? tostring(monitor.threshold) : "20")), "$${try(monitor.threshold, 80)}", (try(monitor.threshold, null) != null ? tostring(monitor.threshold) : "80")), "$${try(monitor.threshold, 100)}", (try(monitor.threshold, null) != null ? tostring(monitor.threshold) : "100")), "$${try(monitor.threshold, 1000)}", (try(monitor.threshold, null) != null ? tostring(monitor.threshold) : "1000"))
+        rendered_description = replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(try(coalesce(try(monitor.description_override, null), try(local.monitor_definition_map[monitor.effective_target].description, null), try(local.monitor_definition_map[monitor.effective_target].description_template, null)), ""), "$${group.service_name}", (try(group.service_name, null) != null ? tostring(group.service_name) : "")), "$${group.cluster_name}", (try(group.cluster_name, null) != null ? tostring(group.cluster_name) : "")), "$${group.namespace}", (try(group.namespace, null) != null ? tostring(group.namespace) : "")), "$${group.stage}", (try(group.stage, null) != null ? tostring(group.stage) : "")), "$${try(monitor.threshold, 5)}", (try(monitor.threshold, null) != null ? tostring(monitor.threshold) : "5")), "$${try(monitor.threshold, 10)}", (try(monitor.threshold, null) != null ? tostring(monitor.threshold) : "10")), "$${try(monitor.threshold, 20)}", (try(monitor.threshold, null) != null ? tostring(monitor.threshold) : "20")), "$${try(monitor.threshold, 80)}", (try(monitor.threshold, null) != null ? tostring(monitor.threshold) : "80")), "$${try(monitor.threshold, 100)}", (try(monitor.threshold, null) != null ? tostring(monitor.threshold) : "100")), "$${try(monitor.threshold, 1000)}", (try(monitor.threshold, null) != null ? tostring(monitor.threshold) : "1000"))
         rendered_dimensions = {
-          for dim_key, dim_template in try(merge(local.monitor_definition_map[monitor.target_name], try(monitor.metric, null) != null ? { dimensions = monitor.metric.dimensions } : {}).dimensions, {}) :
+          for dim_key, dim_template in try(merge(local.monitor_definition_map[monitor.effective_target], try(monitor.metric, null) != null ? { dimensions = monitor.metric.dimensions } : {}).dimensions, {}) :
           dim_key => replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(tostring(dim_template), "$${group.service_name}", (try(group.service_name, null) != null ? tostring(group.service_name) : "")), "$${group.cluster_name}", (try(group.cluster_name, null) != null ? tostring(group.cluster_name) : "")), "$${group.namespace}", (try(group.namespace, null) != null ? tostring(group.namespace) : "")), "$${group.stage}", (try(group.stage, null) != null ? tostring(group.stage) : "")), "$${try(monitor.threshold, 5)}", (try(monitor.threshold, null) != null ? tostring(monitor.threshold) : "5")), "$${try(monitor.threshold, 10)}", (try(monitor.threshold, null) != null ? tostring(monitor.threshold) : "10")), "$${try(monitor.threshold, 20)}", (try(monitor.threshold, null) != null ? tostring(monitor.threshold) : "20")), "$${try(monitor.threshold, 80)}", (try(monitor.threshold, null) != null ? tostring(monitor.threshold) : "80")), "$${try(monitor.threshold, 100)}", (try(monitor.threshold, null) != null ? tostring(monitor.threshold) : "100")), "$${try(monitor.threshold, 1000)}", (try(monitor.threshold, null) != null ? tostring(monitor.threshold) : "1000"))
         }
         rendered_metric_query = {
-          for query_key, query in try(merge(local.monitor_definition_map[monitor.target_name], length(try(monitor.metric_query, [])) > 0 ? { metric_query = { for query in monitor.metric_query : query.id => query } } : {}).metric_query, {}) :
+          for query_key, query in try(merge(local.monitor_definition_map[monitor.effective_target], length(try(monitor.metric_query, [])) > 0 ? { metric_query = { for query in monitor.metric_query : query.id => query } } : {}).metric_query, {}) :
           query_key => merge(query, try(query.metric, null) != null ? {
             metric = merge(query.metric, {
               dimensions = {
@@ -213,13 +284,32 @@ locals {
     ]
   ])
 
+  monitor_instances = [
+    for item in local.groups : merge(item, {
+      monitor_id = jsonencode([item.service_key, item.monitor_group_name, item.monitor_key])
+      monitor_name = (
+        (length(item.monitor.telemetry_sources) > 0 || try(item.monitor.inherited_source, null) != null) &&
+        try(coalesce(item.monitor.name_override, null), null) == null
+        ) ? format(
+        "%s [%s]",
+        substr(item.monitor_name, 0, 244),
+        substr(sha1(jsonencode([item.service_key, item.monitor_group_name, item.monitor_key])), 0, 8)
+      ) : item.monitor_name
+    })
+  ]
+
+  alarm_rules = {
+    for group in local.monitor_instances : group.monitor_name => group
+    if !group.dashboard_only || contains(group.monitor.telemetry_sources, "insights_query") || try(group.monitor.inherited_source, null) == "insights_query"
+  }
+
   groups_map = {
-    for group in local.groups : group.monitor_name => group
-    if !group.dashboard_only
+    for name, group in local.alarm_rules : name => group
+    if !contains(group.monitor.telemetry_sources, "insights_query") && try(group.monitor.inherited_source, null) != "insights_query"
   }
 
   dashboard_monitor_map = {
-    for group in local.groups : format("%s/%s", group.service_key, group.monitor_key) => group
+    for group in local.monitor_instances : group.monitor_id => group
   }
 
   sns_actions    = [for item in data.aws_sns_topic.sns : item.arn]
