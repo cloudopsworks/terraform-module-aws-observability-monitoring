@@ -64,12 +64,41 @@ variable "slo_settings" {
 ## Monitoring groups configuration - yaml format
 # monitor_groups:
 #   - name: applications                              # (Required) Unique monitor group and fleet dashboard name.
+#     log_filters: # (Optional) Log rules applied to every resource in this group. Default: {}.
+#       application_errors: # (Required) Stable rule key used for member overrides.
+#         threshold: 5 # (Optional) Alarm at 5 matches or more. Filter default: 1.
+#         period: 300 # (Optional) Count matches per 300 seconds. Filter default: 60.
+#         log_filter: # (Required for log_filters) Log pattern source.
+#           log_group_name: /apps/prod/{service_name} # (Required) Existing log group. {service_name} expands to the resource name.
+#           pattern: '{ $.level = "ERROR" }' # (Required) CloudWatch Logs filter pattern.
+#           service_field: service # (Optional) Top-level JSON field containing the service name for shared groups.
+#     span_filters: # (Optional) Span rules applied to every resource in this group. Default: {}.
+#       failed_requests: # (Required) Stable rule key used for member overrides.
+#         span_filter: # (Required for span_filters) Application Signals span source.
+#           status: ERROR # (Optional) Span status. Valid values: ERROR, OK, UNSET.
+#     insights_queries: # (Optional) Logs Insights rules applied to every resource in this group. Default: {}.
+#       declined_payments: # (Required) Stable rule key used for member overrides.
+#         insights_query: # (Required for insights_queries) Scheduled Logs Insights query.
+#           log_group_identifiers: # (Required) Existing log group names or ARNs.
+#             - /apps/prod/{service_name}
+#           query_string: 'filter event = "payment_declined"' # (Required) Logs Insights QL query.
+#           service_field: service                  # (Optional) Top-level field containing the service name for shared groups.
+#           scheduled_query_role_arn: arn:aws:iam::123456789012:role/observability-log-queries # (Required) Existing scheduled query role.
+#           aggregation_expression: count(*) # (Optional) Result aggregation. Default: count(*).
+#           ingestion_delay_seconds: 60 # (Optional) Offset the query window for late records. Default: 0.
 #     monitors:
 #       - service_name: "checkout-helm"              # (Required) Service or resource name used by monitor presets.
 #         type: eks                                  # (Required) Resource type. Valid values: eks, lambda, apigateway, ec2, alb, elasticbeanstalk, custom.
 #         cluster_name: "eks-main"                  # (Required for eks) EKS cluster name.
 #         namespace: "default"                      # (Required for eks) Kubernetes namespace.
+#         app_signals: # (Optional) Application Signals identity for span rules.
+#           service: checkout-helm # (Optional) Override the resource service name for span matching.
+#           environment: eks:eks-prod-use1/checkout-prod # (Optional for EKS and Lambda) Application Signals environment for span matching.
 #         monitors:
+#           - key: application_errors               # (Required for group overrides) Match the group rule key.
+#             threshold: 10                         # (Optional) Override just this member's threshold.
+#           - key: failed_requests                  # (Required for group overrides) Match the group rule key.
+#             enabled: false                         # (Optional) Disable just this member's inherited rule.
 #           - name: "REQUEST LATENCY"               # (Required) Alarm display name.
 #             target_name: lat_eks_service_requests_apm # (Required) Built-in preset key, or custom for an inline metric.
 #             priority: 2                           # (Required) Alarm priority used in the generated name.
@@ -92,6 +121,42 @@ variable "monitor_groups" {
     condition     = try(length(distinct([for monitor_group in var.monitor_groups : monitor_group.name])) == length(var.monitor_groups), false)
     error_message = "Each monitor_groups name must be unique."
   }
+  validation {
+    condition = try(alltrue([
+      for group in var.monitor_groups :
+      length(keys(try(merge(group.log_filters), {}))) +
+      length(keys(try(merge(group.span_filters), {}))) +
+      length(keys(try(merge(group.insights_queries), {}))) == length(distinct(concat(
+        keys(try(merge(group.log_filters), {})),
+        keys(try(merge(group.span_filters), {})),
+        keys(try(merge(group.insights_queries), {}))
+      )))
+    ]), false)
+    error_message = "Group-wide log_filters, span_filters, and insights_queries must use distinct monitor keys within a group."
+  }
+
+  validation {
+    condition = try(alltrue(flatten([
+      for group in var.monitor_groups : [
+        for source, rules in {
+          log_filter     = try(group.log_filters, null)
+          span_filter    = try(group.span_filters, null)
+          insights_query = try(group.insights_queries, null)
+          } : [
+          for rule in merge(rules) :
+          !try(coalesce(rule.enabled, true), true) || (
+            try(rule[source], null) != null && can(merge(rule[source])) &&
+            try(length(rule.metric_query), 0) == 0 &&
+            alltrue([for other in ["log_filter", "span_filter", "insights_query", "metric", "target_name", "preset"] :
+              other == source || try(rule[other], null) == null
+            ])
+          )
+        ]
+      ]
+    ])), false)
+    error_message = "Each group-wide rule must declare the source matching its group map (log_filter, span_filter, or insights_query). Use that source alone."
+  }
+
 }
 
 variable "alarm_targets" {
@@ -125,6 +190,26 @@ variable "alarm_targets" {
 #         preset: lat_apigateway_service_requests   # (Optional) Built-in/custom monitor preset. Default: monitor key.
 #         priority: 2                               # (Optional) Alarm priority. Default: 3.
 #         threshold: 500                            # (Optional) Alarm threshold. Default: preset-specific.
+#       application_errors:
+#         log_filter:                              # (Optional) Count matching events in one existing log group.
+#           log_group_name: /apps/prod/checkout     # (Required) Existing CloudWatch Logs group.
+#           pattern: '{ $.level = "ERROR" }'        # (Required) CloudWatch Logs filter pattern.
+#           service_field: service                  # (Optional) Top-level JSON field containing the service name for shared groups.
+#         threshold: 5                              # (Optional) Default: 1.
+#         period: 300                               # (Optional) Default: 60 seconds.
+#       failed_spans:
+#         span_filter:                             # (Optional) Count ingested Application Signals spans from this service and environment.
+#           operation: "POST /orders/{id}"          # (Optional) Exact operation.
+#           status: ERROR                           # (Optional) Valid values: ERROR, OK, UNSET.
+#       declined_payments:
+#         insights_query:                          # (Optional) Native CloudWatch Logs Insights alarm.
+#           log_group_identifiers:                  # (Required) Existing log group names or ARNs.
+#             - /apps/prod/checkout
+#           query_string: 'filter event = "payment_declined"' # (Required) Logs Insights QL query.
+#           service_field: service                  # (Optional) Top-level field containing the service name for shared groups.
+#           scheduled_query_role_arn: arn:aws:iam::123456789012:role/observability-log-queries # (Required) Existing scheduled query role.
+#           aggregation_expression: count(*)        # (Optional) Default: count(*).
+#           ingestion_delay_seconds: 60 # (Optional) Offset the query window for late records. Default: 0.
 #     slos:
 #       latency:
 #         type: metric-query                        # (Required) Valid values: golden-signal, golden-signal-op, operational, metric-query, request-based, synthetics, rum.
@@ -236,6 +321,23 @@ variable "services" {
       override              = optional(bool, false)
       name_override         = optional(string)
       description_override  = optional(string)
+      log_filter = optional(object({
+        log_group_name = string
+        pattern        = string
+        service_field  = optional(string)
+      }))
+      span_filter = optional(object({
+        operation = optional(string)
+        status    = optional(string)
+      }))
+      insights_query = optional(object({
+        log_group_identifiers    = list(string)
+        query_string             = string
+        service_field            = optional(string)
+        scheduled_query_role_arn = string
+        aggregation_expression   = optional(string)
+        ingestion_delay_seconds  = optional(number)
+      }))
       metric = optional(object({
         namespace   = string
         metric_name = string

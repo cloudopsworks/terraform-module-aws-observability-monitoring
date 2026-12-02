@@ -1,0 +1,132 @@
+services:
+  checkout:
+    resource_type: eks_service
+    resource:
+      eks:
+        cluster_name: eks-apps
+        namespace: prod
+        service_name: checkout
+      app_signals:
+        service: checkout-api
+        environment: checkout-production
+    monitors:
+      latency:
+        preset: lat_eks_service_requests_apm
+        name_override: Checkout latency
+      payment_declined:
+        name_override: Checkout payment declines
+        log_filter:
+          log_group_name: /apps/prod/checkout-v2
+          pattern: '{ $.event = "payment_declined" }'
+        threshold: 5
+        period: 300
+      charge_failures:
+        span_filter:
+          operation: POST /charge/{id}
+          status: ERROR
+        threshold: 3
+        period: 300
+      retry_volume:
+        name_override: Checkout latency
+        log_filter:
+          log_group_name: /apps/prod/checkout
+          pattern: '{ $.event = "retry" }'
+        dashboard_only: true
+      disabled_rule:
+        enabled: false
+        span_filter:
+          operation: DELETE /charge
+      slow_checkout:
+        insights_query:
+          log_group_identifiers:
+            - /apps/prod/checkout
+          query_string: fields duration | filter event = "checkout"
+          aggregation_expression: avg(duration)
+          scheduled_query_role_arn: arn:aws:iam::123456789012:role/CloudWatchLogAlarmQuery
+          ingestion_delay_seconds: 60
+        priority: 2
+        comparison_operator: GreaterThanThreshold
+        threshold: 750
+        period: 300
+        evaluation_periods: 3
+        datapoints_to_alarm: 2
+        treat_missing_data: breaching
+  payments:
+    resource_type: lambda_function
+    resource:
+      lambda:
+        function_name: payments
+    monitors:
+      retry_volume:
+        name_override: Checkout latency
+        log_filter:
+          log_group_name: /apps/prod/payments
+          pattern: '{ $.event = "retry" }'
+        dashboard_only: true
+  disabled_service:
+    enabled: false
+    resource_type: lambda_function
+    resource:
+      lambda:
+        function_name: disabled-service
+    monitors:
+      errors:
+        log_filter:
+          log_group_name: /aws/lambda/disabled-service
+          pattern: ERROR
+
+monitor_groups:
+  - name: backend
+    log_filters:
+      application_errors:
+        log_filter:
+          log_group_name: /apps/prod/backend
+          pattern: '{ $.level = "ERROR" }'
+          service_field: service
+        threshold: 5
+        period: 300
+      disabled_group_rule:
+        enabled: false
+        log_filter:
+          log_group_name: /apps/prod/{service_name}
+          pattern: 'DISABLED'
+    span_filters:
+      failed_requests:
+        span_filter:
+          status: ERROR
+        threshold: 3
+    insights_queries:
+      error_events:
+        insights_query:
+          log_group_identifiers:
+            - /apps/prod/backend
+          query_string: fields event
+          service_field: service
+          scheduled_query_role_arn: arn:aws:iam::123456789012:role/CloudWatchLogAlarmQuery
+    monitors:
+      - service_name: inventory
+        type: eks
+        cluster_name: eks-apps
+        namespace: prod
+        monitors:
+          - key: application_errors
+            threshold: 10
+            log_filter:
+              pattern: '{ $.level = "FATAL" }'
+          - key: failed_requests
+            enabled: false
+          - key: disabled_group_rule
+            threshold: 12
+          - key: stock_updates
+            log_filter:
+              log_group_name: /apps/prod/{service_name}
+              pattern: '{ $.event = "stock_updated" }'
+      - service_name: payments
+        type: eks
+        cluster_name: eks-apps
+        namespace: prod
+        monitors:
+          - key: error_events
+            insights_query:
+              log_group_identifiers:
+                - arn:aws:logs:us-east-1:123456789012:log-group:/apps/prod/backend
